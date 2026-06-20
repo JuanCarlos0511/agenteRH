@@ -1,0 +1,71 @@
+-- Habilitar extensión para generación de UUIDs si no está activa
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- Definición de Enums para control estricto de estados
+CREATE TYPE vacancy_status AS ENUM ('ABIERTA', 'CERRADA');
+CREATE TYPE interview_status AS ENUM ('EN_PROCESO', 'CONCLUIDA', 'TIMEOUT', 'ABANDONADA');
+CREATE TYPE message_sender AS ENUM ('CANDIDATO', 'AGENTE', 'SISTEMA');
+
+-- 1. Tabla de Vacantes (Perfiles Deseados)
+CREATE TABLE vacancies (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    title VARCHAR(100) NOT NULL,
+    description TEXT NOT NULL, -- Job Description pura
+    raw_requirements JSONB NOT NULL, -- Habilidades clave extraídas en JSON
+    status vacancy_status DEFAULT 'ABIERTA',
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 2. Tabla de Candidatos (Datos Maestros)
+CREATE TABLE candidates (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    phone VARCHAR(20) UNIQUE NOT NULL, -- Identificador natural (WhatsApp ID)
+    full_name VARCHAR(150),
+    email VARCHAR(100),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 3. Tabla de Entrevistas (Control de Estados y Sesiones)
+CREATE TABLE interviews (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    candidate_id UUID REFERENCES candidates(id) ON DELETE CASCADE,
+    vacancy_id UUID REFERENCES vacancies(id) ON DELETE CASCADE,
+    session_id VARCHAR(100) UNIQUE NOT NULL, -- Llave compuesta (phone_vacancyId)
+    status interview_status DEFAULT 'EN_PROCESO',
+    started_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    last_activity_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    closed_at TIMESTAMP WITH TIME ZONE,
+    
+    CONSTRAINT unique_candidate_vacancy UNIQUE (candidate_id, vacancy_id)
+);
+
+-- 4. Tabla de Historial de Chat (Auditoría y Rehidratación de Memoria)
+CREATE TABLE chat_messages (
+    id BIGSERIAL PRIMARY KEY,
+    interview_id UUID REFERENCES interviews(id) ON DELETE CASCADE,
+    sender message_sender NOT NULL,
+    content TEXT NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Índices Estratégicos para Alta Concurrencia
+CREATE INDEX idx_candidates_phone ON candidates(phone);
+CREATE INDEX idx_interviews_session ON interviews(session_id);
+CREATE INDEX idx_interviews_status ON interviews(status);
+CREATE INDEX idx_chat_messages_interview ON chat_messages(interview_id, created_at ASC);
+
+-- Trigger automático para actualizar el timestamp de 'last_activity_at' en las entrevistas
+CREATE OR REPLACE FUNCTION update_last_activity()
+RETURNS TRIGGER AS $$
+BEGIN
+    UPDATE interviews 
+    SET last_activity_at = CURRENT_TIMESTAMP 
+    WHERE id = NEW.interview_id;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trigger_update_interview_activity
+AFTER INSERT ON chat_messages
+FOR EACH ROW EXECUTE FUNCTION update_last_activity();
