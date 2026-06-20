@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -53,6 +54,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         version="1.0.0",
     )
 
+    # Inicializar cliente HTTP global para reutilizar sockets
+    async_client = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
+    app.state.http_client = async_client
+
     # Crear tablas automáticamente (estrategia MVP)
     async with async_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -62,6 +67,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     # Limpieza al detener
+    await async_client.aclose()
     await async_engine.dispose()
     logger.info("Aplicación detenida")
 

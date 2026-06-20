@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import verify_api_key
@@ -27,6 +27,7 @@ router = APIRouter(prefix="/webhook", tags=["Webhooks"])
 
 @router.post("/whatsapp", response_model=WebhookResponse)
 async def receive_whatsapp_message(
+    request: Request,
     payload: EvolutionWebhookPayload,
     session: AsyncSession = Depends(get_db_session),
 ) -> WebhookResponse:
@@ -106,8 +107,10 @@ async def receive_whatsapp_message(
         text_length=len(text),
     )
 
+    http_client = request.app.state.http_client
+
     # Procesar mensaje
-    service = InterviewService(session)
+    service = InterviewService(session, http_client)
     agent_response = await service.process_incoming_message(
         phone=phone,
         text=text,
@@ -115,7 +118,7 @@ async def receive_whatsapp_message(
     )
 
     # Enviar respuesta al candidato
-    whatsapp = WhatsAppService()
+    whatsapp = WhatsAppService(http_client)
     try:
         await whatsapp.send_message(phone=phone, text=agent_response)
     except Exception as exc:
@@ -124,8 +127,6 @@ async def receive_whatsapp_message(
             phone=phone,
             error=str(exc),
         )
-    finally:
-        await whatsapp.close()
 
     return WebhookResponse(
         status="processed",
@@ -138,8 +139,9 @@ async def receive_whatsapp_message(
     dependencies=[Depends(verify_api_key)],
 )
 async def close_interview_from_n8n(
+    request: Request,
     interview_id: uuid.UUID,
-    request: InterviewCloseRequest,
+    payload_close: InterviewCloseRequest,
     session: AsyncSession = Depends(get_db_session),
 ) -> dict:
     """Cierra una entrevista por solicitud de n8n.
@@ -159,12 +161,13 @@ async def close_interview_from_n8n(
         HTTPException: Si la entrevista no existe o la transición de
                        estado no es válida (HTTP 400/404).
     """
-    service = InterviewService(session)
+    http_client = request.app.state.http_client
+    service = InterviewService(session, http_client)
 
     try:
         interview = await service.close_interview(
             interview_id=interview_id,
-            reason=request.reason,
+            reason=payload_close.reason,
         )
     except ValueError as exc:
         error_message = str(exc)
@@ -175,7 +178,7 @@ async def close_interview_from_n8n(
     logger.info(
         "Entrevista cerrada vía n8n",
         interview_id=str(interview_id),
-        reason=request.reason,
+        reason=payload_close.reason,
     )
 
     return {

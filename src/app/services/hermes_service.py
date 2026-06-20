@@ -31,12 +31,9 @@ class HermesService:
     generada por el modelo.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, client: httpx.AsyncClient) -> None:
         self.settings = get_settings()
-        self.client = httpx.AsyncClient(
-            base_url=self.settings.HERMES_API_URL,
-            timeout=httpx.Timeout(60.0),
-        )
+        self.client = client
         self.logger = get_logger("hermes_service")
 
     # ── API pública ──────────────────────────
@@ -88,8 +85,9 @@ class HermesService:
         )
 
         try:
+            url = f"{self.settings.HERMES_API_URL}/v1/chat/completions"
             response = await self.client.post(
-                "/v1/chat/completions",
+                url,
                 json=payload,
             )
             response.raise_for_status()
@@ -131,11 +129,6 @@ class HermesService:
             raise ValueError(
                 f"El formato de respuesta de Hermes es inválido: {exc}"
             ) from exc
-
-    async def close(self) -> None:
-        """Cierra el cliente HTTP de forma ordenada."""
-        await self.client.aclose()
-        self.logger.debug("Cliente HTTP de Hermes cerrado")
 
     # ── Helpers privados ─────────────────────
 

@@ -78,7 +78,7 @@ class InterviewRepository(BaseRepository[Interview]):
         return result.scalars().first()
 
     async def create_interview(
-        self, candidate_id: uuid.UUID, vacancy_id: uuid.UUID
+        self, candidate_id: uuid.UUID, vacancy_id: uuid.UUID | None
     ) -> Interview:
         """Crea una nueva entrevista para un candidato y una vacante.
 
@@ -93,7 +93,7 @@ class InterviewRepository(BaseRepository[Interview]):
         Returns:
             La entrevista recién creada con valores generados por la DB.
         """
-        session_id: str = f"{candidate_id}_{vacancy_id}"
+        session_id: str = f"{candidate_id}_{vacancy_id or 'explorer'}"
         return await self.create(
             candidate_id=candidate_id,
             vacancy_id=vacancy_id,

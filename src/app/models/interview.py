@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
-from sqlalchemy import Enum, ForeignKey, String, UniqueConstraint, text
+from sqlalchemy import DDL, Enum, ForeignKey, Index, String, event, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.app.models.base import Base
@@ -55,10 +55,11 @@ class Interview(Base):
 
     __tablename__ = "interviews"
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "idx_one_active_interview_per_candidate",
             "candidate_id",
-            "vacancy_id",
-            name="unique_candidate_vacancy",
+            unique=True,
+            postgresql_where=text("status = 'EN_PROCESO'"),
         ),
     )
 
@@ -71,9 +72,9 @@ class Interview(Base):
         ForeignKey("candidates.id", ondelete="CASCADE"),
         nullable=False,
     )
-    vacancy_id: Mapped[uuid.UUID] = mapped_column(
+    vacancy_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         ForeignKey("vacancies.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
     session_id: Mapped[str] = mapped_column(
         String(100),
@@ -102,7 +103,7 @@ class Interview(Base):
     candidate: Mapped["Candidate"] = relationship(
         lazy="selectin",
     )
-    vacancy: Mapped["Vacancy"] = relationship(
+    vacancy: Mapped[Optional["Vacancy"]] = relationship(
         lazy="selectin",
     )
     messages: Mapped[list["ChatMessage"]] = relationship(
@@ -118,3 +119,23 @@ class Interview(Base):
             f"<Interview(id={self.id!s}, session={self.session_id!r}, "
             f"status={self.status.value})>"
         )
+
+# --- Triggers DDL ---
+trigger_ddl = DDL(
+    """
+    CREATE OR REPLACE FUNCTION update_last_activity()
+    RETURNS TRIGGER AS $$
+    BEGIN
+        NEW.last_activity_at = NOW();
+        RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;
+
+    DROP TRIGGER IF EXISTS trg_interviews_last_activity ON interviews;
+    CREATE TRIGGER trg_interviews_last_activity
+    BEFORE UPDATE ON interviews
+    FOR EACH ROW
+    EXECUTE FUNCTION update_last_activity();
+    """
+)
+event.listen(Interview.__table__, "after_create", trigger_ddl)

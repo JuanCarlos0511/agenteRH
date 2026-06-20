@@ -20,12 +20,9 @@ class WhatsAppService:
     para despachar mensajes de texto plano a los candidatos.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, client: httpx.AsyncClient) -> None:
         self.settings = get_settings()
-        self.client = httpx.AsyncClient(
-            base_url=self.settings.EVOLUTION_API_URL,
-            timeout=httpx.Timeout(15.0),
-        )
+        self.client = client
         self.logger = get_logger("whatsapp_service")
 
     # ── API pública ──────────────────────────
@@ -66,8 +63,9 @@ class WhatsAppService:
         )
 
         try:
+            url_full = f"{self.settings.EVOLUTION_API_URL}{url}"
             response = await self.client.post(
-                url,
+                url_full,
                 json=payload,
                 headers=headers,
             )
@@ -97,7 +95,3 @@ class WhatsAppService:
             )
             return False
 
-    async def close(self) -> None:
-        """Cierra el cliente HTTP de forma ordenada."""
-        await self.client.aclose()
-        self.logger.debug("Cliente HTTP de WhatsApp cerrado")

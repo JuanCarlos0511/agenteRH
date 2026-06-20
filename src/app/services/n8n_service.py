@@ -28,9 +28,9 @@ class N8nService:
     subsiguientes (evaluación, notificación a RRHH, etc.).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, client: httpx.AsyncClient) -> None:
         self.settings = get_settings()
-        self.client = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
+        self.client = client
         self.logger = get_logger("n8n_service")
 
     # ── API pública ──────────────────────────
@@ -103,11 +103,6 @@ class N8nService:
                 error=str(exc),
             )
             return False
-
-    async def close(self) -> None:
-        """Cierra el cliente HTTP de forma ordenada."""
-        await self.client.aclose()
-        self.logger.debug("Cliente HTTP de n8n cerrado")
 
     # ── Helpers privados ─────────────────────
 

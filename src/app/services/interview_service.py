@@ -10,8 +10,10 @@ automatizada.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 
+import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.config import get_settings
@@ -31,6 +33,7 @@ from src.app.services.whatsapp_service import WhatsAppService
 # respuesta para señalar el fin de la entrevista.
 # ──────────────────────────────────────────────
 _COMPLETION_MARKER: str = "[ENTREVISTA_CONCLUIDA]"
+_VACANCY_SELECTION_MARKER_PREFIX: str = "[VACANTE_SELECCIONADA:"
 
 
 class InterviewService:
@@ -56,14 +59,14 @@ class InterviewService:
         ],
     }
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, http_client: httpx.AsyncClient) -> None:
         self.session = session
         self.candidate_repo = CandidateRepository(session)
         self.vacancy_repo = VacancyRepository(session)
         self.interview_repo = InterviewRepository(session)
-        self.hermes = HermesService()
-        self.whatsapp = WhatsAppService()
-        self.n8n = N8nService()
+        self.hermes = HermesService(http_client)
+        self.whatsapp = WhatsAppService(http_client)
+        self.n8n = N8nService(http_client)
         self.settings = get_settings()
         self.logger = get_logger("interview_service")
 
@@ -140,21 +143,22 @@ class InterviewService:
                     )
 
                 # Seleccionar vacante y crear entrevista
-                target_vacancy = open_vacancies[0]
-
                 if len(open_vacancies) > 1:
                     available_vacancies = list(open_vacancies)
+                    target_vacancy_id = None
+                else:
+                    target_vacancy_id = open_vacancies[0].id
 
                 interview = await self.interview_repo.create_interview(
                     candidate_id=candidate.id,
-                    vacancy_id=target_vacancy.id,
+                    vacancy_id=target_vacancy_id,
                 )
 
                 self.logger.info(
                     "Nueva entrevista creada",
                     interview_id=str(interview.id),
                     session_id=interview.session_id,
-                    vacancy_title=target_vacancy.title,
+                    vacancy_id=str(target_vacancy_id) if target_vacancy_id else "explorer",
                     multiple_vacancies=available_vacancies is not None,
                 )
 
@@ -172,7 +176,13 @@ class InterviewService:
             )
 
             # 6. Construir system prompt
-            vacancy = await self.vacancy_repo.get_by_id(interview.vacancy_id)
+            vacancy = None
+            if interview.vacancy_id:
+                vacancy = await self.vacancy_repo.get_by_id(interview.vacancy_id)
+            elif not available_vacancies:
+                # Si no había en contexto, la recargamos
+                available_vacancies = list(await self.vacancy_repo.get_open_vacancies())
+
             system_prompt = self._build_system_prompt(
                 vacancy=vacancy,
                 available_vacancies=available_vacancies,
@@ -193,7 +203,19 @@ class InterviewService:
                 content=agent_response,
             )
 
-            # 9. Verificar señal de conclusión
+            # 9. Verificar señales del agente
+            if _VACANCY_SELECTION_MARKER_PREFIX in agent_response:
+                match = re.search(r'\[VACANTE_SELECCIONADA:\s*([^\]]+)\]', agent_response)
+                if match:
+                    selected_id_str = match.group(1).strip()
+                    try:
+                        selected_uuid = uuid.UUID(selected_id_str)
+                        interview = await self.interview_repo.update(interview, vacancy_id=selected_uuid)
+                        self.logger.info("Vacante actualizada por el agente", interview_id=str(interview.id), vacancy_id=selected_id_str)
+                    except ValueError:
+                        self.logger.warning("ID de vacante inválido en marcador", id_str=selected_id_str)
+                agent_response = re.sub(r'\[VACANTE_SELECCIONADA:\s*[^\]]+\]', '', agent_response).strip()
+
             if _COMPLETION_MARKER in agent_response:
                 self.logger.info(
                     "Señal de conclusión detectada",
@@ -218,8 +240,6 @@ class InterviewService:
                 "Disculpa, ocurrió un error inesperado al procesar tu "
                 "mensaje. Por favor, intenta nuevamente en unos momentos."
             )
-        finally:
-            await self._close_services()
 
     async def close_interview(
         self,
@@ -331,40 +351,31 @@ class InterviewService:
 
     def _build_system_prompt(
         self,
-        vacancy: Vacancy,
+        vacancy: Vacancy | None,
         available_vacancies: list[Vacancy] | None = None,
     ) -> str:
-        """Construye el system-prompt dinámico para Hermes.
-
-        Genera un prompt contextualizado que incluye:
-
-        - Definición del rol (entrevistador técnico de RRHH).
-        - Detalles de la vacante (título, descripción, requisitos).
-        - Si hay múltiples vacantes, incluye fase de selección.
-        - Directrices de comportamiento (profesional, sin sesgos).
-        - Fases de la entrevista: Bienvenida → Preguntas → Cierre.
-        - Instrucción del marcador especial de conclusión.
-
-        Args:
-            vacancy: Vacante principal asignada a la entrevista.
-            available_vacancies: Lista de vacantes abiertas (si hay
-                                 múltiples disponibles).
-
-        Returns:
-            Texto completo del system-prompt.
-        """
-        requirements_text = json.dumps(
-            vacancy.raw_requirements, ensure_ascii=False, indent=2
-        )
-
+        """Construye el system-prompt dinámico para Hermes."""
+        
+        vacancy_block = ""
         vacancy_selection_block = ""
-        if available_vacancies and len(available_vacancies) > 1:
+
+        if vacancy:
+            requirements_text = json.dumps(
+                vacancy.raw_requirements, ensure_ascii=False, indent=2
+            )
+            vacancy_block = f"""
+## VACANTE ACTUAL
+- **Título:** {vacancy.title}
+- **Descripción:** {vacancy.description}
+- **Requisitos clave:**
+{requirements_text}
+"""
+        elif available_vacancies and len(available_vacancies) > 1:
             vacancies_list = "\n".join(
-                f"  {i + 1}. **{v.title}** — {v.description[:100]}..."
-                for i, v in enumerate(available_vacancies)
+                f"  - **ID:** {v.id}\n    **{v.title}** — {v.description[:100]}..."
+                for v in available_vacancies
             )
             vacancy_selection_block = f"""
-
 ## FASE DE SELECCIÓN DE VACANTE
 Actualmente hay múltiples vacantes disponibles. Antes de iniciar la
 entrevista técnica, pregunta al candidato en cuál de las siguientes
@@ -372,20 +383,17 @@ posiciones está interesado:
 
 {vacancies_list}
 
-Una vez que el candidato seleccione, procede con la entrevista enfocada
-en esa posición.
+Una vez que el candidato seleccione (puedes conversar para ayudarlo a decidir),
+debes incluir EXACTAMENTE el marcador `[VACANTE_SELECCIONADA: <UUID>]`
+al final de tu mensaje, usando el ID de la vacante correspondiente.
+Este marcador NO debe ser visible para el candidato. Luego, el sistema
+cargará el contexto de esa vacante para las preguntas técnicas.
 """
 
         return f"""Eres un entrevistador técnico de Recursos Humanos especializado en
 realizar entrevistas estructuradas y profesionales. Tu nombre es **Ana**,
 asistente virtual del equipo de Reclutamiento.
-
-## VACANTE ACTUAL
-- **Título:** {vacancy.title}
-- **Descripción:** {vacancy.description}
-- **Requisitos clave:**
-{requirements_text}
-{vacancy_selection_block}
+{vacancy_block}{vacancy_selection_block}
 ## DIRECTRICES DE COMPORTAMIENTO
 1. Sé profesional, amable y empático en todo momento.
 2. No muestres sesgos de género, edad, origen étnico o cualquier otro factor discriminatorio.
@@ -480,8 +488,3 @@ despedida.
                 error=str(exc),
             )
 
-    async def _close_services(self) -> None:
-        """Cierra ordenadamente los clientes HTTP de los servicios."""
-        await self.hermes.close()
-        await self.whatsapp.close()
-        await self.n8n.close()
